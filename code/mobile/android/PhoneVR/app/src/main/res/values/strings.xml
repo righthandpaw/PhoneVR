@@ -51,6 +51,10 @@
     <string name="settings_fov_hint">100% shows exactly what the lens geometry says. Lower values zoom in and make text easier to read. 80% is the default.</string>
     <string name="settings_floor">Height (floor) mode</string>
     <string name="settings_floor_hint">How your head height is worked out when ARCore is on.</string>
+    <string name="settings_upscaling">Sharpen low-resolution streams (upscaling)</string>
+    <string name="settings_upscaling_hint">Only does something when the stream resolution set in the dashboard is smaller than the screen. Costs some GPU time: turn it off on slow phones if the picture feels laggy.</string>
+    <string name="settings_low_latency">Low-latency video decoding</string>
+    <string name="settings_low_latency_hint">Asks the phone\'s video decoder to show each frame as soon as it is ready. Works on Qualcomm phones and on Android 11 or newer. Turn it off if the stream freezes or will not start.</string>
     <string name="settings_note">Changes are saved straight away and apply the next time you start VR.</string>
     <string-array name="floor_mode_choices">
         <item>0 - Relative to where tracking started</item>

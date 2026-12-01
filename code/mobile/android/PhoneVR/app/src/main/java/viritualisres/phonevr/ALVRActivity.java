@@ -120,6 +120,17 @@ public class ALVRActivity extends AppCompatActivity
         setFloorModeNative(
                 appSettings.getInt(
                         SettingsActivity.KEY_FLOOR_MODE, SettingsActivity.DEFAULT_FLOOR_MODE));
+        setUpscalingNative(
+                appSettings.getBoolean(
+                        SettingsActivity.KEY_UPSCALING_ENABLED,
+                        SettingsActivity.DEFAULT_UPSCALING_ENABLED));
+        boolean lowLatencyDecoder =
+                appSettings.getBoolean(
+                        SettingsActivity.KEY_LOW_LATENCY_DECODER,
+                        SettingsActivity.DEFAULT_LOW_LATENCY_DECODER);
+        // Android's standard "low-latency" decoder key only exists from Android 11 (API 30).
+        setLowLatencyDecoderNative(
+                lowLatencyDecoder, lowLatencyDecoder && VERSION.SDK_INT >= VERSION_CODES.R);
 
         setContentView(R.layout.activity_vr);
         glView = findViewById(R.id.surface_view);
@@ -304,6 +315,10 @@ public class ALVRActivity extends AppCompatActivity
     private native void setStreamFovScaleNative(float scale);
 
     private native void setFloorModeNative(int mode);
+
+    private native void setUpscalingNative(boolean enabled);
+
+    private native void setLowLatencyDecoderNative(boolean qcomKey, boolean androidKey);
 
     private native void destroyNative();
 

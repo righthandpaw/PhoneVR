@@ -93,6 +93,40 @@
             android:text="@string/settings_floor_hint"
             android:textAppearance="@style/TextAppearance.AppCompat.Caption" />
 
+        <!-- Client-side upscaling on / off -->
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/settings_upscaling_switch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="32dp"
+            android:text="@string/settings_upscaling"
+            android:textAppearance="@style/TextAppearance.AppCompat.Subhead"
+            app:switchPadding="12dp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="@string/settings_upscaling_hint"
+            android:textAppearance="@style/TextAppearance.AppCompat.Caption" />
+
+        <!-- Low-latency video decoding on / off -->
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/settings_low_latency_switch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="32dp"
+            android:text="@string/settings_low_latency"
+            android:textAppearance="@style/TextAppearance.AppCompat.Subhead"
+            app:switchPadding="12dp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="@string/settings_low_latency_hint"
+            android:textAppearance="@style/TextAppearance.AppCompat.Caption" />
+
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
