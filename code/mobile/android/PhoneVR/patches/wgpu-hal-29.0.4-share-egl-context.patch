@@ -1,0 +1,52 @@
+--- a/src/gles/egl.rs	2026-12-01 22:10:12.252421206 +0900
++++ b/src/gles/egl.rs	2026-12-01 22:10:12.383528355 +0900
+@@ -480,7 +480,9 @@
+                 wgt::Gles3MinorVersion::Version2 => 2,
+             });
+         }
+-        if flags.contains(wgt::InstanceFlags::DEBUG) {
++        // PHONEVR: no debug EGL context (the PowerVR GE8300 driver crashes formatting its own
++        // debug messages; see the debug-output change further down).
++        if false && flags.contains(wgt::InstanceFlags::DEBUG) {
+             if version >= (1, 5) {
+                 log::debug!("\tEGL context: +debug");
+                 context_attributes.push(khronos_egl::CONTEXT_OPENGL_DEBUG);
+@@ -501,6 +503,18 @@
+         gl_context_attributes.extend(&context_attributes);
+         gles_context_attributes.extend(&context_attributes);
+ 
++        // PHONEVR: share GL objects with the app's current EGL context (GLSurfaceView), so
++        // textures the app creates with glGenTextures are visible inside this context.
++        // Mali drivers refuse to share between a robust and a non-robust context (BadMatch); the
++        // robustness fallback loop below (upstream since wgpu 29) already retries without robust
++        // access in that case, so the old PhoneVR retry is no longer needed.
++        let share_context = egl.get_current_context();
++        if share_context.is_some() {
++            log::info!("PhoneVR: sharing the new EGL context with the app's current context");
++        } else {
++            log::warn!("PhoneVR: no current EGL context to share with; app textures will not be visible");
++        }
++
+         let context = {
+             #[derive(Copy, Clone)]
+             enum Robustness {
+@@ -542,7 +556,7 @@
+                     let mut context_attributes = base_attributes.to_vec();
+                     context_attributes.extend(&robustness_attributes);
+ 
+-                    match egl.create_context(display, config, None, &context_attributes) {
++                    match egl.create_context(display, config, share_context, &context_attributes) {
+                         Ok(context) => {
+                             match robustness {
+                                 Some(Robustness::Core) => {
+@@ -1005,7 +1019,9 @@
+             });
+         }
+ 
+-        if self.flags.contains(wgt::InstanceFlags::VALIDATION) && gl.supports_debug() {
++        // PHONEVR: GL debug output stays off; the PowerVR GE8300 driver crashes while formatting
++        // one of its own debug messages inside glTexSubImage2D (SIGSEGV in strlen/vsnprintf).
++        if false && self.flags.contains(wgt::InstanceFlags::VALIDATION) && gl.supports_debug() {
+             log::debug!("Enabling GLES debug output");
+             unsafe { gl.enable(glow::DEBUG_OUTPUT) };
+             unsafe { gl.debug_message_callback(super::gl_debug_message_callback) };

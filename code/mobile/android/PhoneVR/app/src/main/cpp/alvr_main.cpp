@@ -95,7 +95,18 @@ const uint64_t VSYNC_QUEUE_INTERVAL_NS = 30e6;
 // real per-eye size. Only worth turning on when the stream is smaller than the display, e.g. to
 // save Wi-Fi bandwidth or decoder load: set the server's video resolution lower in the dashboard.
 // The upscale factor is worked out from the stream size, so there is nothing else to tune.
+// Default; the app's Settings screen can change it (see setUpscalingNative). On weak GPUs (e.g.
+// the PowerVR GE8300 in the UMIDIGI A3S) the extra full-screen pass may cost more than it gives.
 constexpr bool ENABLE_UPSCALING = true;
+
+// Ask the hardware video decoder to hand out each frame as soon as it is decoded instead of
+// holding a few back. Two keys are set when this is on:
+//   - "vendor.qti-ext-dec-low-latency.enable": Qualcomm decoders only (ignored elsewhere).
+//   - "low-latency": Android's standard key (MediaFormat.KEY_LOW_LATENCY). It only exists from
+//     Android 11, so the Java side passes it as on only for Android 11 and newer.
+// Default; the app's Settings screen can change it (see setLowLatencyDecoderNative). Turning it
+// off gives a baseline to compare against, or a fallback if a phone's decoder misbehaves.
+constexpr bool LOW_LATENCY_DECODER = true;
 constexpr float UPSCALING_MAX_FACTOR = 3.0f;  // the same limit as ALVR's own slider
 // Same defaults as ALVR's own settings.
 constexpr bool UPSCALING_EDGE_DIRECTION = true;
@@ -205,6 +216,9 @@ struct NativeContext {
     // Settings chosen on the app's Settings screen (the constants above are the defaults).
     float streamFovScale = STREAM_FOV_SCALE;
     int heightMode = ARCORE_HEIGHT_MODE;
+    bool upscalingEnabled = ENABLE_UPSCALING;
+    bool qcomLowLatencyDecoder = LOW_LATENCY_DECODER;
+    bool androidLowLatencyDecoder = false;  // only set on Android 11+ (see setLowLatencyDecoderNative)
     bool arSessionRunning = false;  // ArSession_resume() done and not yet paused; under arMutex
     int videoFramesSeen = 0;        // decoded frames since the stream started (render thread)
     ArSession *arSession = nullptr;
@@ -925,6 +939,23 @@ Java_viritualisres_phonevr_ALVRActivity_setFloorModeNative(JNIEnv *, jobject, ji
     info("Setting: ARCore floor/height mode %d", CTX.heightMode);
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_viritualisres_phonevr_ALVRActivity_setUpscalingNative(JNIEnv *, jobject, jboolean enabled) {
+    CTX.upscalingEnabled = (bool) enabled;
+    info("Setting: client-side upscaling %s", CTX.upscalingEnabled ? "allowed" : "off");
+}
+
+// qcomKey: the switch on the Settings screen. androidKey: the same switch, but already forced
+// off by the Java side on Android 10 and older, where the standard key does not exist.
+extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_setLowLatencyDecoderNative(
+    JNIEnv *, jobject, jboolean qcomKey, jboolean androidKey) {
+    CTX.qcomLowLatencyDecoder = (bool) qcomKey;
+    CTX.androidLowLatencyDecoder = (bool) androidKey;
+    info("Setting: low-latency decoder: Qualcomm key %s, Android key %s",
+         CTX.qcomLowLatencyDecoder ? "on" : "off",
+         CTX.androidLowLatencyDecoder ? "on" : "off (off in settings or Android < 11)");
+}
+
 extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_destroyNative(JNIEnv *,
                                                                                         jobject) {
     alvr_destroy_opengl();
@@ -1210,7 +1241,7 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_render
             // product to whole pixels, exactly as done here), so the textures we hand over have
             // to be that big too. A texture of the wrong size is what turned the screen black.
             float upscaleFactor = 1.0f;
-            if (ENABLE_UPSCALING) {
+            if (CTX.upscalingEnabled) {
                 float wantW = (float) (CTX.screenWidth / 2) / (float) started.view_width;
                 float wantH = (float) CTX.screenHeight / (float) started.view_height;
                 float want = std::min(wantW, wantH);
@@ -1301,16 +1332,30 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_render
                 constexpr bool FORCE_SOFTWARE_DECODER = false;
 
                 // Same options the stock ALVR client gets from the server's defaults.
-                AlvrMediacodecOption decoderOptions[3] = {};
-                decoderOptions[0].key = "operating-rate";
-                decoderOptions[0].ty = ALVR_MEDIACODEC_PROP_TYPE_INT32;
-                decoderOptions[0].value.int32 = INT32_MAX;
-                decoderOptions[1].key = "priority";
-                decoderOptions[1].ty = ALVR_MEDIACODEC_PROP_TYPE_INT32;
-                decoderOptions[1].value.int32 = 0;
-                decoderOptions[2].key = "vendor.qti-ext-dec-low-latency.enable";
-                decoderOptions[2].ty = ALVR_MEDIACODEC_PROP_TYPE_INT32;
-                decoderOptions[2].value.int32 = 1;
+                // Up to 4 options: the first two always, the low-latency ones only when the
+                // Settings switch is on (see LOW_LATENCY_DECODER).
+                AlvrMediacodecOption decoderOptions[4] = {};
+                uint64_t optionCount = 0;
+                decoderOptions[optionCount].key = "operating-rate";
+                decoderOptions[optionCount].ty = ALVR_MEDIACODEC_PROP_TYPE_INT32;
+                decoderOptions[optionCount].value.int32 = INT32_MAX;
+                optionCount++;
+                decoderOptions[optionCount].key = "priority";
+                decoderOptions[optionCount].ty = ALVR_MEDIACODEC_PROP_TYPE_INT32;
+                decoderOptions[optionCount].value.int32 = 0;
+                optionCount++;
+                if (CTX.qcomLowLatencyDecoder) {
+                    decoderOptions[optionCount].key = "vendor.qti-ext-dec-low-latency.enable";
+                    decoderOptions[optionCount].ty = ALVR_MEDIACODEC_PROP_TYPE_INT32;
+                    decoderOptions[optionCount].value.int32 = 1;
+                    optionCount++;
+                }
+                if (CTX.androidLowLatencyDecoder) {
+                    decoderOptions[optionCount].key = "low-latency";
+                    decoderOptions[optionCount].ty = ALVR_MEDIACODEC_PROP_TYPE_INT32;
+                    decoderOptions[optionCount].value.int32 = 1;
+                    optionCount++;
+                }
 
                 AlvrDecoderConfig decoderConfig = {};
                 decoderConfig.codec = event.DECODER_CONFIG.codec;
@@ -1318,15 +1363,15 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_render
                 decoderConfig.max_buffering_frames = 1.5f;
                 decoderConfig.buffering_history_weight = 0.9f;
                 decoderConfig.options = decoderOptions;
-                decoderConfig.options_count = 3;
+                decoderConfig.options_count = optionCount;
                 decoderConfig.config_buffer =
                     reinterpret_cast<const uint8_t *>(configBuffer.data());
                 decoderConfig.config_buffer_size = configSize;
 
                 info("ALVR Poll Event: ALVR_EVENT_DECODER_CONFIG, codec=%d, config bytes=%llu, "
-                     "software=%d",
+                     "software=%d, options=%llu",
                      (int) decoderConfig.codec, (unsigned long long) configSize,
-                     (int) FORCE_SOFTWARE_DECODER);
+                     (int) FORCE_SOFTWARE_DECODER, (unsigned long long) optionCount);
                 // The saved frame belongs to the previous decoder, if there was one.
                 CTX.lastStreamBuffer = nullptr;
                 alvr_create_decoder(decoderConfig);

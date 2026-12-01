@@ -24,10 +24,14 @@ public class SettingsActivity extends AppCompatActivity {
     static final String KEY_ARCORE_ENABLED = "arcore_enabled";
     static final String KEY_FOV_SCALE = "fov_scale";
     static final String KEY_FLOOR_MODE = "floor_mode";
+    static final String KEY_UPSCALING_ENABLED = "upscaling_enabled";
+    static final String KEY_LOW_LATENCY_DECODER = "low_latency_decoder";
 
     static final boolean DEFAULT_ARCORE_ENABLED = true;
     static final float DEFAULT_FOV_SCALE = 0.8f;
     static final int DEFAULT_FLOOR_MODE = 2;
+    static final boolean DEFAULT_UPSCALING_ENABLED = true;
+    static final boolean DEFAULT_LOW_LATENCY_DECODER = true;
 
     // The slider covers 60% .. 100% in 1% steps (progress 0 .. 40).
     private static final int FOV_MIN_PERCENT = 60;
@@ -95,6 +99,22 @@ public class SettingsActivity extends AppCompatActivity {
                     @Override
                     public void onNothingSelected(AdapterView<?> parent) {}
                 });
+
+        // Client-side upscaling on/off
+        SwitchCompat upscalingSwitch = findViewById(R.id.settings_upscaling_switch);
+        upscalingSwitch.setChecked(
+                prefs.getBoolean(KEY_UPSCALING_ENABLED, DEFAULT_UPSCALING_ENABLED));
+        upscalingSwitch.setOnCheckedChangeListener(
+                (button, isChecked) ->
+                        prefs.edit().putBoolean(KEY_UPSCALING_ENABLED, isChecked).apply());
+
+        // Low-latency video decoding on/off
+        SwitchCompat lowLatencySwitch = findViewById(R.id.settings_low_latency_switch);
+        lowLatencySwitch.setChecked(
+                prefs.getBoolean(KEY_LOW_LATENCY_DECODER, DEFAULT_LOW_LATENCY_DECODER));
+        lowLatencySwitch.setOnCheckedChangeListener(
+                (button, isChecked) ->
+                        prefs.edit().putBoolean(KEY_LOW_LATENCY_DECODER, isChecked).apply());
     }
 
     private void showFovPercent(int percent) {
