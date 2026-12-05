@@ -25,7 +25,7 @@
     <string name="pick_logfile">Pick a log file to open</string>
     <string name="use_phonevr_legacy_streamer">Use PhoneVR(GoogleVR API) legacy Server</string>
     <string name="use_alvr_streamer_recommended">Connect to ALVR Server</string>
-    <string name="phonevr_support_common">This fork of PhoneVR is only compatible with ALVR 21.0.0-dev14</string>
+    <string name="phonevr_support_common">This fork of PhoneVR is only compatible with ALVR 21.0.0-dev17</string>
     <string-array name="logsFiles">
         <item>pvrlog.txt</item>
         <item>pvrDebuglog.txt</item>
@@ -47,6 +47,8 @@
     <string name="settings_title">PhoneVR settings</string>
     <string name="settings_arcore">Use ARCore position tracking</string>
     <string name="settings_arcore_hint">Lets you lean and move your head. Needs a phone that supports ARCore and uses the camera. Turn it off for rotation-only (3DoF) tracking.</string>
+    <string name="settings_arcore_unsupported">This phone does not support ARCore, so only rotation (3DoF) tracking is available.</string>
+    <string name="settings_arcore_not_installed">This phone supports ARCore, but Google Play Services for AR is not installed or is out of date. Install or update it from the Play Store, then come back to this screen.</string>
     <string name="settings_fov">Zoom of the streamed picture (field of view)</string>
     <string name="settings_fov_hint">100% shows exactly what the lens geometry says. Lower values zoom in and make text easier to read. 80% is the default.</string>
     <string name="settings_floor">Height (floor) mode</string>
