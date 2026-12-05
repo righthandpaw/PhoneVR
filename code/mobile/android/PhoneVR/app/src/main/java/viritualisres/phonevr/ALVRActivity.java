@@ -112,6 +112,13 @@ public class ALVRActivity extends AppCompatActivity
                         SettingsActivity.KEY_ARCORE_ENABLED,
                         SettingsActivity.DEFAULT_ARCORE_ENABLED);
         Log.i(TAG, "ARCore enabled in settings: " + enableARCore);
+        // Never start ARCore when it is known to be missing on this phone, even if the setting was
+        // saved as on (e.g. on another phone via backup, or before ARCore was uninstalled).
+        if (enableARCore
+                && SettingsActivity.isArCoreKnownMissing(SettingsActivity.checkArCore(this))) {
+            enableARCore = false;
+            Log.i(TAG, "ARCore is not available on this phone; using rotation-only tracking");
+        }
 
         initializeNative(width, height, refreshRate, enableARCore);
         setStreamFovScaleNative(
