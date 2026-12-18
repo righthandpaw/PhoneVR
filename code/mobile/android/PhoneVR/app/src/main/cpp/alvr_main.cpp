@@ -186,6 +186,8 @@ constexpr bool MARKER_SPIKE_ENABLED = false;
 // starts; the first clean sighting becomes the reference. Needs ARCore OFF and the Camera
 // permission. Logcat tag: PhoneVR_TagAnchor.
 constexpr bool TAG_ANCHOR_ENABLED = true;
+// true: only measure and log how far the filter has drifted from the tag, never correct it.
+constexpr bool TAG_ANCHOR_LOG_ONLY = false;
 constexpr int TAG_ID = 0;
 constexpr double TAG_SIZE_M = 0.08;  // black square edge to edge; only roughly needed
 
@@ -985,6 +987,26 @@ static void logHeadFilterCheck(uint64_t nowNs) {
          "%.3f %.3f %.3f%s",
          upVectorAngleDeg(own, cardboard), yawDiffDeg, d.biasDps[0], d.biasDps[1], d.biasDps[2],
          d.biasReady ? "" : " (not measured yet: hold still)");
+
+    // Every 10 s: is the gyro still enough for the bias estimator, and is the sensor stream clean?
+    static phonevr::HeadOrientationFilter::Diagnostics prev = {};
+    static uint64_t lastStatNs = 0;
+    if (lastStatNs == 0) { prev = d; lastStatNs = nowNs; }
+    if (nowNs - lastStatNs >= 10000000000ULL) {
+        double secs = (double) (nowNs - lastStatNs) * 1e-9;
+        info("HeadFilter stillness (last %.0f s): gyro %.0f Hz, max gap %.0f ms, %llu gap skips | "
+             "%llu windows: %llu used for bias, %llu rejected for gyro noise, %llu for acceleration, "
+             "%llu still but bias moved | gyro noise now %.2f deg/s (a window counts as still below 0.60)",
+             secs, (double) (d.samples - prev.samples) / secs, d.maxGapMs,
+             (unsigned long long) (d.gapSkips - prev.gapSkips),
+             (unsigned long long) (d.windows - prev.windows),
+             (unsigned long long) (d.windowsUsed - prev.windowsUsed),
+             (unsigned long long) (d.windowsGyroNoisy - prev.windowsGyroNoisy),
+             (unsigned long long) (d.windowsAccelBad - prev.windowsAccelBad),
+             (unsigned long long) (d.windowsMeanOff - prev.windowsMeanOff), d.gyroNoiseDps);
+        prev = d;
+        lastStatNs = nowNs;
+    }
 }
 
 void inputThread() {
@@ -1188,6 +1210,7 @@ extern "C" JNIEXPORT void JNICALL Java_viritualisres_phonevr_ALVRActivity_resume
     }
     if (TAG_ANCHOR_ENABLED && USE_OWN_HEAD_FILTER && !CTX.arcoreEnabled) {
         // (the reference is dropped by the anchor whenever the filter restarts)
+        CTX.tagAnchor.setLogOnly(TAG_ANCHOR_LOG_ONLY);
         CTX.tagAnchor.start(&CTX.headFilter, [] { return CTX.headSensors.sign(); });
     }
 

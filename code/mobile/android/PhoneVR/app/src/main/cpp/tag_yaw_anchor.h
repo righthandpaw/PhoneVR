@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
+#include <cstdio>
 #include <cstdint>
 #include <functional>
 #include <thread>
@@ -54,9 +55,20 @@ public:
         double gain = 0.5;             // fraction of the measured drift corrected per burst
         double maxStillDps = 4.0;
         double maxMoveDuringFrameDeg = 0.7;
+        double maxSpreadDeg = 1.2;     // sightings in one burst must agree to this; else the burst is ignored
+        // Learning the steady yaw drift (gyro bias the stillness estimator can't see because the
+        // head is rarely still). Only intervals with little head movement teach it.
+        double learnMinIntervalSec = 15.0;
+        double learnMaxIntervalSec = 150.0;
+        double learnFullWeightMotionDps = 6.0;   // average head motion at or below this: full weight
+        double learnZeroWeightMotionDps = 12.0;  // at or above this: ignored
+        double learnGain = 0.25;                 // fraction of the measured residual rate absorbed per interval
+        double maxLearnedDriftDps = 0.15;
         double maxTiltDeg = 3.5;       // D must be a pure yaw rotation, else planar flip
         double maxReferenceUprightDeg = 15.0;
-        double aimConeDeg = 35.0;      // camera must point this close to the reference view
+        double maxViewShiftPx = 60.0;  // a reading counts only if the tag sits this close (px) to where it was in the reference image:
+                                       // the pose estimate is biased by viewing angle (about -0.06 deg per px seen on the A3S)
+        double aimConeDeg = 10.0;      // camera must point this close to the reference view (the lens sees about +-26 deg)
         double bigDriftDeg = 20.0;     // beyond this: suspect the tag moved
         int bigDriftBursts = 3;        // ... and after this many in a row, re-reference
         double minMargin = 40.0;
@@ -84,6 +96,10 @@ public:
         if (thread_.joinable()) thread_.join();
     }
 
+    // Measure and log the drift but never correct the filter. Use it to see how much the filter
+    // really drifts on its own (the readings then are the full uncorrected drift).
+    void setLogOnly(bool v) { logOnly_ = v; }
+
     Camera &camera() { return camera_; }
 
     // for tests / diagnostics
@@ -101,11 +117,27 @@ private:
     }
     static double deg(double rad) { return rad * 180.0 / M_PI; }
 
+    // Throttled "why isn't it doing anything" line: at most one per 5 s, only when the text changes
+    // class or 5 s have passed.
+    __attribute__((format(printf, 2, 3))) void logWait(const char *fmt, ...) {
+        auto now = Clock::now();
+        if (now - lastWaitLog_ < std::chrono::seconds(5)) return;
+        lastWaitLog_ = now;
+        char buf[160];
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(buf, sizeof buf, fmt, ap);
+        va_end(ap);
+        logi("%s%s", buf, hasRef_ ? "" : "  [no reference yet]");
+    }
+    Clock::time_point lastWaitLog_{};
+
     Config cfg_;
     Camera camera_;
     HeadOrientationFilter *filter_ = nullptr;
     std::function<int()> signFn_;
     std::atomic<bool> running_{false};
+    std::atomic<bool> logOnly_{false};
     std::thread thread_;
 
     // reference (worker thread; hasRef_/corrections_ are read by tests)
@@ -114,6 +146,8 @@ private:
     double refR_[9] = {};
     double refAxis_[3] = {};
     uint32_t refEpoch_ = 0;
+    double refSizePx_ = 0;
+    double refU_ = 0, refV_ = 0;  // tag position in the image (px from centre) when the reference was taken
     int bigDriftStreak_ = 0;
 
     struct Sighting {
@@ -138,7 +172,13 @@ private:
             wait = 0.5;  // gate re-check interval while not due / not aimed
 
             HeadOrientationFilter::RawState st = filter_->rawState();
-            if (!st.valid || st.speedDps > cfg_.maxStillDps) continue;
+            if (!st.valid || st.speedDps > cfg_.maxStillDps) {
+                if (!st.valid)
+                    logWait("waiting: head filter not running yet");
+                else
+                    logWait("waiting: head not still (speed %.1f deg/s, need < %.1f)", st.speedDps, cfg_.maxStillDps);
+                continue;
+            }
             if (hasRef_ && st.epoch != refEpoch_) {
                 logi("filter restarted (phone turned round or resumed): reference dropped");
                 hasRef_ = false;
@@ -150,7 +190,11 @@ private:
                 tagyaw::headFromCamera(camera_.info().sensorOrientation, sign, Rhc);
                 tagyaw::cameraAxisWorld(st.q, Rhc, axis);
                 double dot = axis[0] * refAxis_[0] + axis[1] * refAxis_[1] + axis[2] * refAxis_[2];
-                if (deg(std::acos(std::max(-1.0, std::min(1.0, dot)))) > cfg_.aimConeDeg) continue;
+                double aimDeg = deg(std::acos(std::max(-1.0, std::min(1.0, dot))));
+                if (aimDeg > cfg_.aimConeDeg) {
+                    logWait("waiting: camera points %.0f deg away from where the tag was (limit %.0f)", aimDeg, cfg_.aimConeDeg);
+                    continue;
+                }
             }
 
             if (!camera_.open(cfg_.cameraWidth, cfg_.cameraHeight)) {
@@ -188,6 +232,7 @@ private:
         std::vector<Sighting> good;
         int seen = 0, notStill = 0, rejectedTilt = 0, rejectedUpright = 0, frames = 0;
         double uprightMin = 1e9, uprightMax = -1, minSpeed = 1e9, camElevDeg = 0;
+        double sizeSum = 0, marginSum = 0, sizeMin = 1e9, uSum = 0, vSum = 0;
         auto deadline = Clock::now() + std::chrono::duration<double>(cfg_.burstSec + 2.0);
         auto measureStart = Clock::time_point::max();
 
@@ -210,6 +255,11 @@ private:
                     d.sizePx >= cfg_.minSizePx) { m = &d; break; }
             if (!m) continue;
             seen++;
+            sizeSum += m->sizePx;
+            uSum += m->centre[0] - cx;
+            vSum += m->centre[1] - cy;
+            marginSum += m->margin;
+            sizeMin = std::min(sizeMin, (double) m->sizePx);
             minSpeed = std::min(minSpeed, std::min(filter_->rawState().speedDps, 1e9));
             if (!s0.valid || !s1.valid || s0.epoch != s1.epoch || (hasRef_ && s0.epoch != refEpoch_) ||
                 s0.speedDps > cfg_.maxStillDps || s1.speedDps > cfg_.maxStillDps ||
@@ -270,6 +320,13 @@ private:
             if (have) good.push_back(best);
         }
 
+        if (seen > 0)
+        {
+            char ratio[48] = "";
+            if (hasRef_ && refSizePx_ > 0) snprintf(ratio, sizeof ratio, ", size x%.2f of reference", sizeSum / seen / refSizePx_);
+            logi("  tag as seen: mean size %.0f px (min %.0f, want > 40), margin %.0f, %d of %d frames, image offset from centre (%+.0f, %+.0f) px%s",
+                 sizeSum / seen, sizeMin, marginSum / seen, seen, frames, uSum / seen, vSum / seen, ratio);
+        }
         if ((int) good.size() < cfg_.minFrames) {
             logi("burst: %d frames, tag %d in %d, %d not still, %d tilted, %d not upright -> only %d usable (need %d)",
                  frames, cfg_.tagId, seen, notStill, rejectedTilt, rejectedUpright, (int) good.size(), cfg_.minFrames);
@@ -286,7 +343,7 @@ private:
             std::vector<double> sorted = yaw;
             std::sort(sorted.begin(), sorted.end());
             double med = sorted[sorted.size() / 2];
-            if (deg(sorted.back() - sorted.front()) > 3.0) {
+            if (deg(sorted.back() - sorted.front()) > cfg_.maxSpreadDeg) {
                 logi("burst: tag seen but the %d sightings disagree by %.1f deg: not taking it as reference",
                      (int) good.size(), deg(sorted.back() - sorted.front()));
                 return false;
@@ -296,20 +353,32 @@ private:
                 if (std::fabs(yaw[i] - med) < std::fabs(yaw[pick] - med)) pick = i;
             for (int i = 0; i < 9; i++) refR_[i] = good[pick].Rwt[i];
             refEpoch_ = refEpochCandidate_;
+            refSizePx_ = seen > 0 ? sizeSum / seen : 0;
+            refU_ = seen > 0 ? uSum / seen : 0;
+            refV_ = seen > 0 ? vSum / seen : 0;
             for (int i = 0; i < 3; i++) refAxis_[i] = candAxis_[i];
             bigDriftStreak_ = 0;
             hasRef_ = true;
+            haveLastReading_ = false;
             logi("REFERENCE captured from %d sightings (tag id %d). Yaw anchoring is now on.",
                  (int) good.size(), cfg_.tagId);
             return true;
         }
 
+        if (seen > 0) {
+            double du = uSum / seen - refU_, dv = vSum / seen - refV_;
+            if (std::fabs(du) > cfg_.maxViewShiftPx || std::fabs(dv) > cfg_.maxViewShiftPx) {
+                logi("burst: tag is %+.0f,%+.0f px from where it was in the reference image (limit %.0f): viewing angle too different, not trusting this reading",
+                     du, dv, cfg_.maxViewShiftPx);
+                return false;
+            }
+        }
         std::vector<double> d;
         for (auto &g : good) d.push_back(tagyaw::yawDrift(g.Rwt, refR_, nullptr));
         std::sort(d.begin(), d.end());
         double med = d[d.size() / 2];
         double spread = deg(d.back() - d.front());
-        if (spread > 3.0) {
+        if (spread > cfg_.maxSpreadDeg) {
             logi("burst: %d sightings spread %.1f deg: ignoring", (int) good.size(), spread);
             return false;
         }
@@ -327,14 +396,66 @@ private:
             return true;
         }
         bigDriftStreak_ = 0;
+        const double thisQueue = pendingAtFrame_ + (-cfg_.gain * residual);  // correction queued after this burst
+        {
+            // How much drift appeared since the previous accepted reading (beyond what the
+            // corrections we queued then have actually moved), and how much the head moved
+            // meanwhile.
+            HeadOrientationFilter::RawState now = filter_->rawState();
+            double peak = filter_->takePeakDps();
+            auto tNow = Clock::now();
+            double tSec = std::chrono::duration<double>(tNow - lastReadingTime_).count();
+            if (haveLastReading_) {
+                double applied = lastQueue_ - pendingAtFrame_;
+                double added = med - lastMed_ - applied;  // rad
+                double path = now.pathDeg - lastPathDeg_;
+                logi("  since last reading %.0f s ago: drift added %+.2f deg | head moved %.0f deg in total (%.1f deg/s average), %.0f deg of it faster than 100 deg/s, peak %.0f deg/s",
+                     tSec, deg(added), path, path / std::max(tSec, 1e-3), now.fastPathDeg - lastFastPathDeg_, peak);
+                learnDrift(added, tSec, path / std::max(tSec, 1e-3));
+            }
+            haveLastReading_ = true;
+            lastReadingTime_ = tNow;
+            lastPathDeg_ = now.pathDeg;
+            lastFastPathDeg_ = now.fastPathDeg;
+            lastMed_ = med;
+            lastQueue_ = logOnly_ ? 0.0 : thisQueue;
+        }
+        if (logOnly_) {
+            logi("burst: %d sightings, yaw drift %+.2f deg (spread %.2f)  [LOG ONLY: no correction applied]",
+                 (int) good.size(), deg(med), spread);
+            return true;
+        }
         filter_->addYawCorrection(-cfg_.gain * residual);
         corrections_++;
-        logi("burst: %d sightings, yaw drift %+.2f deg (pending %+.2f) -> correcting %+.2f deg (applied at <= %.1f deg/s)",
-             (int) good.size(), deg(med), deg(pendingAtFrame_), deg(-cfg_.gain * residual),
-             0.3);
+        logi("burst: %d sightings, yaw drift %+.2f deg (spread %.2f, pending %+.2f) -> correcting %+.2f deg (applied slowly)",
+             (int) good.size(), deg(med), spread, deg(pendingAtFrame_), deg(-cfg_.gain * residual));
         return true;
     }
 
+    // The filter's steady yaw drift, learned from readings taken while the head moved little.
+    // `added` is the drift (rad) that appeared over tSec beyond the queued corrections; the filter
+    // already compensates the rate learned so far, so this is the residual: integrate it.
+    void learnDrift(double added, double tSec, double motionDps) {
+        if (logOnly_ || tSec < cfg_.learnMinIntervalSec || tSec > cfg_.learnMaxIntervalSec) return;
+        double w = (cfg_.learnZeroWeightMotionDps - motionDps) /
+                   (cfg_.learnZeroWeightMotionDps - cfg_.learnFullWeightMotionDps);
+        w = std::max(0.0, std::min(1.0, w));
+        if (w <= 0.0) {
+            logi("  (not learning from this interval: too much head movement, %.1f deg/s average)", motionDps);
+            return;
+        }
+        double residualRate = added / tSec;  // rad/s
+        double maxRate = cfg_.maxLearnedDriftDps * M_PI / 180.0;
+        double rate = filter_->yawDriftRate() + cfg_.learnGain * w * residualRate;
+        rate = std::max(-maxRate, std::min(maxRate, rate));
+        filter_->setYawDriftRate(rate);
+        logi("  learned steady yaw drift: %+.3f deg/s now compensated (this interval %+.3f deg/s, weight %.2f)",
+             deg(rate), deg(residualRate), w);
+    }
+
+    bool haveLastReading_ = false;
+    Clock::time_point lastReadingTime_{};
+    double lastPathDeg_ = 0, lastFastPathDeg_ = 0, lastMed_ = 0, lastQueue_ = 0;
     uint32_t refEpochCandidate_ = 0;
     double candAxis_[3] = {};
     double pendingAtFrame_ = 0;

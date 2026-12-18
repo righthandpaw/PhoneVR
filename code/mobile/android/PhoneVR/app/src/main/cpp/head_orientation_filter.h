@@ -58,12 +58,24 @@ public:
         double speedDps;     // smoothed angular speed (~0.3 s time constant)
         uint32_t epoch;      // changes whenever the world frame restarts (init / reset)
         double pendingYawRad;// yaw correction queued but not yet applied
+        double pathDeg;      // total head rotation since start (sum of |angular velocity| dt)
+        double fastPathDeg;  // ... of which done faster than 100 deg/s
         bool valid;
     };
 
     struct Diagnostics {
         double biasDps[3];
         bool biasReady;
+        // Cumulative counters (take differences between two calls to get rates).
+        uint64_t samples;         // gyro samples integrated
+        uint64_t gapSkips;        // samples skipped because the gap since the previous one was > 100 ms
+        double maxGapMs;          // largest gap between gyro samples seen so far
+        uint64_t windows;         // still-detection windows evaluated
+        uint64_t windowsAccelBad; // ... rejected: phone accelerating / not at 1 g
+        uint64_t windowsGyroNoisy;// ... rejected: gyro noise above stillGyroStdDps
+        uint64_t windowsMeanOff;  // ... rejected: still, but mean far from the current bias
+        uint64_t windowsUsed;     // ... accepted, bias updated
+        double gyroNoiseDps;      // gyro std-dev (worst axis) in the last evaluated window
     };
 
     // (Two constructors rather than "cfg = Config()": a default argument can't use Config's
@@ -93,7 +105,9 @@ public:
         }
         double dt = (double) (timestampNs - lastTs_) * 1e-9;
         lastTs_ = timestampNs;
-        if (dt <= 0.0 || dt > 0.1) return;  // clock hiccup or pause: don't integrate
+        if (dt > maxGapMs_ * 1e-3) maxGapMs_ = dt * 1e3;
+        if (dt <= 0.0 || dt > 0.1) { gapSkips_++; return; }  // clock hiccup or pause: don't integrate
+        samples_++;
 
         double aMag = std::sqrt(ax_ * ax_ + ay_ * ay_ + az_ * az_);
         bias_.push(gx, gy, gz, aMag);
@@ -106,6 +120,9 @@ public:
             double sp = std::sqrt(wx * wx + wy * wy + wz * wz) * 180.0 / M_PI;
             double a = 1.0 - std::exp(-dt / 0.3);
             speedDps_ += a * (sp - speedDps_);
+            pathDeg_ += sp * dt;
+            if (sp > 100.0) fastPathDeg_ += sp * dt;
+            peakDps_ = std::max(peakDps_, sp);
         }
 
         // "up" in the head frame = second row of the rotation matrix
@@ -138,6 +155,15 @@ public:
         double inv = 1.0 / std::sqrt(nw * nw + nx * nx + ny * ny + nz * nz);
         qw_ = nw * inv; qx_ = nx * inv; qy_ = ny * inv; qz_ = nz * inv;
 
+        // learned steady yaw drift: turn the world frame back at that rate
+        if (yawDriftRate_ != 0.0) {
+            double st = -yawDriftRate_ * dt;
+            double q[4] = {qw_, qx_, qy_, qz_}, r[4];
+            mul2(std::cos(st / 2), 0.0, std::sin(st / 2), 0.0, q, r);
+            double n = 1.0 / std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3]);
+            qw_ = r[0] * n; qx_ = r[1] * n; qy_ = r[2] * n; qz_ = r[3] * n;
+        }
+
         // slow external yaw correction: q = Ry(step) (x) q
         if (pendingYaw_ != 0.0) {
             double maxStep = cfg_.maxYawCorrectionRateDps * M_PI / 180.0 * dt;
@@ -148,6 +174,25 @@ public:
             double n = 1.0 / std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3]);
             qw_ = r[0] * n; qx_ = r[1] * n; qy_ = r[2] * n; qz_ = r[3] * n;
         }
+    }
+
+    // Steady yaw drift of the filter, as learned by the tag anchor (rad/s, positive = the filter's
+    // yaw runs ahead). The filter turns its world frame the other way at this rate, continuously.
+    void setYawDriftRate(double radPerSec) {
+        std::lock_guard<std::mutex> lock(m_);
+        yawDriftRate_ = radPerSec;
+    }
+    double yawDriftRate() const {
+        std::lock_guard<std::mutex> lock(m_);
+        return yawDriftRate_;
+    }
+
+    // Fastest head rotation (deg/s) since the previous call.
+    double takePeakDps() {
+        std::lock_guard<std::mutex> lock(m_);
+        double p = peakDps_;
+        peakDps_ = 0;
+        return p;
     }
 
     // Queue a rotation of the filter's world frame about up (positive = counter-clockwise seen
@@ -165,6 +210,8 @@ public:
         r.speedDps = speedDps_;
         r.epoch = epoch_;
         r.pendingYawRad = pendingYaw_;
+        r.pathDeg = pathDeg_;
+        r.fastPathDeg = fastPathDeg_;
         r.valid = initialised_;
         return r;
     }
@@ -228,6 +275,10 @@ public:
         Diagnostics d;
         for (int i = 0; i < 3; i++) d.biasDps[i] = bias_.b[i] * 180.0 / M_PI;
         d.biasReady = bias_.ready;
+        d.samples = samples_; d.gapSkips = gapSkips_; d.maxGapMs = maxGapMs_;
+        d.windows = bias_.nWindows; d.windowsAccelBad = bias_.nAccelBad;
+        d.windowsGyroNoisy = bias_.nGyroNoisy; d.windowsMeanOff = bias_.nMeanOff;
+        d.windowsUsed = bias_.nUsed; d.gyroNoiseDps = bias_.noiseDps;
         return d;
     }
 
@@ -283,6 +334,9 @@ private:
 
         double b[3] = {0, 0, 0};  // bias, rad/s
         bool ready = false;
+        // diagnostics
+        uint64_t nWindows = 0, nAccelBad = 0, nGyroNoisy = 0, nMeanOff = 0, nUsed = 0;
+        double noiseDps = 0;
 
         void push(double gx, double gy, double gz, double aMag) {
             double g[3] = {gx, gy, gz};
@@ -326,10 +380,20 @@ private:
 
         void evaluate() {
             double inv = 1.0 / n;
+            nWindows++;
+            {
+                double worst = 0;
+                for (int i = 0; i < 3; i++) {
+                    double m = sum[i] * inv;
+                    worst = std::max(worst, std::sqrt(std::max(0.0, sumSq[i] * inv - m * m)));
+                }
+                noiseDps = worst * 180.0 / M_PI;
+            }
             double aMean = aSum * inv;
             double aVar = aSumSq * inv - aMean * aMean;
             if (std::fabs(aMean - kG) > cfg.stillAccelMeanTol || aVar > cfg.stillAccelStd * cfg.stillAccelStd) {
                 streak = 0;
+                nAccelBad++;
                 return;
             }
             double stdTol = rad(cfg.stillGyroStdDps);
@@ -337,12 +401,13 @@ private:
             bool meanOk = true;
             for (int i = 0; i < 3; i++) {
                 double mean = sum[i] * inv;
-                if (sumSq[i] * inv - mean * mean > stdTol * stdTol) { streak = 0; return; }
+                if (sumSq[i] * inv - mean * mean > stdTol * stdTol) { streak = 0; nGyroNoisy++; return; }
                 if (std::fabs(mean - (ready ? b[i] : 0.0)) > tol) meanOk = false;
             }
             bool force = false;
             if (!meanOk) {
                 // Still and steady but the mean moved: after ~5 s of that, believe it.
+                nMeanOff++;
                 if (!ready || ++streak < kRebaseStreak) return;
                 force = true;
             }
@@ -350,6 +415,7 @@ private:
             double alpha = (!ready || force) ? 1.0 : cfg.biasGain;
             for (int i = 0; i < 3; i++) b[i] += alpha * (sum[i] * inv - b[i]);
             ready = true;
+            nUsed++;
             sinceUsed = 0;
             streak = 0;
         }
@@ -370,6 +436,10 @@ private:
     double pendingYaw_ = 0;   // rad still to be applied
     double speedDps_ = 1e3;   // smoothed angular speed
     uint32_t epoch_ = 0;
+    uint64_t samples_ = 0, gapSkips_ = 0;
+    double pathDeg_ = 0, fastPathDeg_ = 0, peakDps_ = 0;
+    double yawDriftRate_ = 0;  // rad/s, set by the tag anchor
+    double maxGapMs_ = 0;
 };
 
 }  // namespace phonevr
